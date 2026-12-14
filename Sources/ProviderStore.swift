@@ -23,6 +23,20 @@ final class ProviderStore: ObservableObject {
         }
     }
 
+    /// What each side of the Antigravity menu bar shows. Values:
+    /// "gemini:max|avg", "other:max|avg" (Claude+GPT), "all:max|avg", or a merged lane id.
+    @Published var antigravityLeftPick: String {
+        didSet { antigravityPickChanged(antigravityLeftPick, key: "antigravityLeftPick") }
+    }
+    @Published var antigravityRightPick: String {
+        didSet { antigravityPickChanged(antigravityRightPick, key: "antigravityRightPick") }
+    }
+    private func antigravityPickChanged(_ value: String, key: String) {
+        UserDefaults.standard.set(value, forKey: key)
+        updateStatusBar(force: true)
+        NotificationCenter.default.post(name: .statusItemAnchorDidChange, object: nil)
+    }
+
     // MARK: - Claude local JSONL fallback (offline estimate)
     @Published var data: UsageData = .init()
     @Published var sessionTokenLimit: Int {
@@ -79,6 +93,15 @@ final class ProviderStore: ObservableObject {
         refreshInterval   = ud.object(forKey: "refreshInterval")   != nil
             ? max(30, ud.double(forKey: "refreshInterval")) : 60.0
 
+        // Migrate the earlier per-group picks ("max"/"avg"/lane id) to the slot picks.
+        func migrated(_ old: String?, group: String) -> String? {
+            guard let old else { return nil }
+            return (old == "max" || old == "avg") ? "\(group):\(old)" : old
+        }
+        antigravityLeftPick = ud.string(forKey: "antigravityLeftPick")
+            ?? migrated(ud.string(forKey: "antigravityGeminiPick"), group: "gemini") ?? "gemini:max"
+        antigravityRightPick = ud.string(forKey: "antigravityRightPick")
+            ?? migrated(ud.string(forKey: "antigravityOtherPick"), group: "other") ?? "other:max"
         menubarSource = ud.string(forKey: "menubarSource").flatMap(ProviderID.init) ?? .claude
         if let rawVisible = ud.stringArray(forKey: Self.visibleProvidersKey) {
             let ids = rawVisible.compactMap(ProviderID.init(rawValue:))
@@ -381,6 +404,8 @@ final class ProviderStore: ObservableObject {
         let title: String
         if menubarSource == .antigravity {
             title = " \(antigravityMenubarDisplay())"
+        } else if !hasSessionLimit(menubarSource) {
+            title = " \(weeklyDisplay(for: menubarSource))"
         } else {
             title = " \(sessionDisplay(for: menubarSource)) | \(weeklyDisplay(for: menubarSource))"
         }
@@ -395,7 +420,7 @@ final class ProviderStore: ObservableObject {
         if menubarSource == .antigravity {
             button.toolTip = "Antigravity usage — Gemini | Claude+GPT"
         } else {
-            button.toolTip = "\(menubarSource.displayName) usage — session | weekly"
+            button.toolTip = "\(menubarSource.displayName) usage — \(hasSessionLimit(menubarSource) ? "session | weekly" : "weekly")"
         }
     }
 
@@ -428,9 +453,7 @@ final class ProviderStore: ObservableObject {
     }
 
     func antigravityMenubarDisplay() -> String {
-        let gemini = antigravityMenubarPart(matching: isGeminiAntigravityLane)
-        let claudeGPT = antigravityMenubarPart(matching: isClaudeGPTAntigravityLane)
-        return "\(gemini) | \(claudeGPT)"
+        "\(antigravityMenubarPart(pick: antigravityLeftPick)) | \(antigravityMenubarPart(pick: antigravityRightPick))"
     }
 
     private func isGeminiAntigravityLane(_ lane: ProviderQuotaLane) -> Bool {
@@ -444,14 +467,37 @@ final class ProviderStore: ObservableObject {
             || lane.label.localizedCaseInsensitiveContains("OpenAI")
     }
 
-    private func antigravityMenubarPart(matching predicate: (ProviderQuotaLane) -> Bool) -> String {
-        guard let lanes = usages[.antigravity]?.quotaLanes else { return "—" }
-        let matching = lanes.filter(predicate)
-        guard let highest = matching.max(by: { $0.pct < $1.pct }) else { return "—" }
-        if highest.pct >= 99.99, let resetAt = highest.resetAt, resetAt > Date() {
+    /// All merged Antigravity lanes (for the menu bar pickers).
+    var antigravityAllLanes: [ProviderQuotaLane] { usages[.antigravity]?.quotaLanes ?? [] }
+
+    private func antigravityMenubarPart(pick: String) -> String {
+        let all = antigravityAllLanes
+        guard !all.isEmpty else { return "—" }
+        let parts = pick.split(separator: ":").map(String.init)
+        let candidates: [ProviderQuotaLane]
+        var average = false
+        if parts.count == 2, ["gemini", "other", "all"].contains(parts[0]), ["max", "avg"].contains(parts[1]) {
+            average = parts[1] == "avg"
+            switch parts[0] {
+            case "gemini": candidates = all.filter(isGeminiAntigravityLane)
+            case "other":  candidates = all.filter(isClaudeGPTAntigravityLane)
+            default:       candidates = all
+            }
+        } else if let one = all.first(where: { $0.id == pick }) {
+            candidates = [one]
+        } else {
+            return "—"
+        }
+        guard !candidates.isEmpty else { return "—" }
+        if average {
+            let avg = candidates.map(\.pct).reduce(0, +) / Double(candidates.count)
+            return String(format: "%.2f%%", avg)
+        }
+        let chosen = candidates.max(by: { $0.pct < $1.pct })!
+        if chosen.pct >= 99.99, let resetAt = chosen.resetAt, resetAt > Date() {
             return formatSessionCountdown(resetAt.timeIntervalSinceNow)
         }
-        return String(format: "%.2f%%", highest.pct)
+        return String(format: "%.2f%%", chosen.pct)
     }
 
     private func localSessionDisplay() -> String {
@@ -520,7 +566,14 @@ struct UsageBarVM {
 }
 
 extension ProviderStore {
+    /// Ultra (old Max 20x) has no 5-hour session limit — only the weekly cap applies.
+    func hasSessionLimit(_ id: ProviderID) -> Bool {
+        !(id == .claude && authStates[.claude] == .signedIn
+          && usages[.claude]?.planName?.caseInsensitiveCompare("Ultra") == .orderedSame)
+    }
+
     func sessionBar(for id: ProviderID) -> UsageBarVM? {
+        guard hasSessionLimit(id) else { return nil }
         if authStates[id] == .signedIn, let u = usages[id], let pct = u.sessionPct {
             let atLimit = u.sessionAtLimit
             var reset = "—"
@@ -564,7 +617,7 @@ extension ProviderStore {
             let reset: String
             if let resetAt = lane.resetAt, resetAt > Date() {
                 // Weekly model-scoped caps (e.g. Fable) match the weekly bar clock style.
-                if lane.group == "weekly_scoped" {
+                if lane.group == "weekly_scoped" || lane.group == "credit" {
                     reset = "Resets \(formatResetClock(resetAt))"
                 } else {
                     reset = "Resets in \(formatDuration(resetAt.timeIntervalSinceNow))"
@@ -577,8 +630,8 @@ extension ProviderStore {
             let atLimit = lane.pct >= 99.99
             let vm = UsageBarVM(
                 fraction: min(lane.pct / 100.0, 1.0),
-                usedText: String(format: "%.1f%%", lane.pct),
-                limitText: atLimit ? "LIMIT REACHED" : "100%",
+                usedText: lane.usedText ?? String(format: "%.1f%%", lane.pct),
+                limitText: lane.limitText ?? (atLimit ? "LIMIT REACHED" : "100%"),
                 resetLabel: reset,
                 isActive: true
             )

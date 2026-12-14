@@ -61,6 +61,9 @@ struct ProviderQuotaLane: Sendable, Codable, Identifiable {
     var pct: Double
     var resetAt: Date?
     var resetText: String?
+    /// Optional overrides for lanes that are not plain percentages (e.g. dollar credits).
+    var usedText: String? = nil
+    var limitText: String? = nil
 }
 
 enum AuthState: String, Codable {

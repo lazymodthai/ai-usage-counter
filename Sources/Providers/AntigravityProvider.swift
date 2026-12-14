@@ -87,11 +87,13 @@ final class AntigravityProvider: UsageProvider {
 
         return lines.compactMap { line -> ServerCandidate? in
             guard line.contains("language_server"),
-                  line.contains("--csrf_token"),
                   line.contains("antigravity") else { return nil }
             let parts = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
             guard let pidText = parts.first, let pid = Int(pidText) else { return nil }
-            guard let token = firstMatch(in: line, pattern: #"--csrf_token[=\s]+([A-Za-z0-9-]+)"#) else {
+            // Older Antigravity passes the token as --csrf_token; newer builds (2.40+)
+            // read it from stdin and only export it as ANTIGRAVITY_SERVER_CSRF_TOKEN.
+            guard let token = firstMatch(in: line, pattern: #"--csrf_token[=\s]+([A-Za-z0-9-]+)"#)
+                    ?? csrfTokenFromEnvironment(pid: pid) else {
                 return nil
             }
 
@@ -103,6 +105,11 @@ final class AntigravityProvider: UsageProvider {
             return ServerCandidate(pid: pid, csrfToken: token, score: score)
         }
         .sorted { $0.score > $1.score }
+    }
+
+    nonisolated private static func csrfTokenFromEnvironment(pid: Int) -> String? {
+        let env = runCommand("/bin/ps", ["eww", "-p", "\(pid)", "-o", "command="])
+        return firstMatch(in: env, pattern: #"ANTIGRAVITY_SERVER_CSRF_TOKEN=([A-Za-z0-9-]+)"#)
     }
 
     nonisolated private static func listeningPorts(forPID pid: Int) -> [Int] {
@@ -197,7 +204,7 @@ final class AntigravityProvider: UsageProvider {
         }
 
         let now = Date()
-        let lanes = modelConfigs.compactMap { item -> ProviderQuotaLane? in
+        let rawLanes = modelConfigs.compactMap { item -> ProviderQuotaLane? in
             guard let label = item["label"] as? String else { return nil }
             let quotaInfo = item["quotaInfo"] as? [String: Any] ?? [:]
             let remainingFraction = providerNum(quotaInfo["remainingFraction"]) ?? 0
@@ -215,6 +222,30 @@ final class AntigravityProvider: UsageProvider {
             )
         }
 
+        // Merge effort variants of one model ("X (Low)", "X (High)" …) into a single
+        // lane. They share a quota, so keep the highest usage and its reset time.
+        var order: [String] = []
+        var merged: [String: ProviderQuotaLane] = [:]
+        for lane in rawLanes {
+            let base = baseModelName(lane.label)
+            if var existing = merged[base] {
+                if lane.pct > existing.pct {
+                    existing.pct = lane.pct
+                    existing.resetAt = lane.resetAt
+                    existing.resetText = lane.resetText
+                }
+                merged[base] = existing
+            } else {
+                var m = lane
+                m.label = base
+                m.id = base.lowercased().replacingOccurrences(
+                    of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+                merged[base] = m
+                order.append(base)
+            }
+        }
+        let lanes = order.compactMap { merged[$0] }
+
         guard !lanes.isEmpty else { return nil }
         var usage = ProviderUsage(fetchedAt: now)
         usage.planName = ((userStatus["planStatus"] as? [String: Any])?["planInfo"] as? [String: Any])?["planName"] as? String
@@ -231,6 +262,14 @@ final class AntigravityProvider: UsageProvider {
             with: "-",
             options: .regularExpression
         )
+    }
+
+    /// "Gemini 4 Neon (Medium)" → "Gemini 4 Neon" (drops a trailing effort suffix).
+    static func baseModelName(_ label: String) -> String {
+        let stripped = label.replacingOccurrences(
+            of: #"\s*\([^()]*\)\s*$"#, with: "", options: .regularExpression)
+        let trimmed = stripped.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? label : trimmed
     }
 
     private static func modelGroup(for label: String) -> String? {

@@ -91,11 +91,11 @@ final class ClaudeProvider: UsageProvider {
     }
 
     /// Org uuid for the usage endpoint. The org list (and the plan derived from it)
-    /// is refetched at most once a day; the lastActiveOrg cookie wins for the id.
+    /// is refetched at most once an hour (so plan upgrades show up soon); the lastActiveOrg cookie wins for the id.
     private func resolveOrgID(cookies: [HTTPCookie]) async throws -> String? {
         let ud = UserDefaults.standard
         let cookieOrg = cookies.first(where: { $0.name == "lastActiveOrg" && !$0.value.isEmpty })?.value
-        let fresh = Date().timeIntervalSince(ud.object(forKey: Self.orgIDDateKey) as? Date ?? .distantPast) < 24 * 3600
+        let fresh = Date().timeIntervalSince(ud.object(forKey: Self.orgIDDateKey) as? Date ?? .distantPast) < 3600
         if fresh, let cached = ud.string(forKey: Self.orgIDKey), ud.string(forKey: Self.planKey) != nil {
             return cookieOrg ?? cached
         }
@@ -116,13 +116,14 @@ final class ClaudeProvider: UsageProvider {
         return uuid
     }
 
-    /// "Pro", "Max 5x", "Max 20x", "Team", … from an /api/organizations entry.
+    /// "Pro", "Max" (old 5x), "Ultra" (old 20x), "Team", … from an /api/organizations entry.
     static func planName(for org: [String: Any]) -> String {
         if let name = org["plan_display_name"] as? String, !name.isEmpty { return name }
         let tier = ((org["rate_limit_tier"] as? String) ?? "").lowercased()
         let caps = Set(((org["capabilities"] as? [String]) ?? []).map { $0.lowercased() })
-        if tier.contains("max_20x") { return "Max 20x" }
-        if tier.contains("max_5x") { return "Max 5x" }
+        // Anthropic renamed the tiers: max_20x is now "Ultra", max_5x is now "Max".
+        if tier.contains("ultra") || tier.contains("max_20x") { return "Ultra" }
+        if tier.contains("max_5x") { return "Max" }
         if caps.contains("claude_max") || tier.contains("max") { return "Max" }
         if caps.contains("claude_pro") || tier.contains("pro") { return "Pro" }
         if tier.contains("enterprise") || caps.contains("enterprise") { return "Enterprise" }
@@ -178,34 +179,44 @@ final class ClaudeProvider: UsageProvider {
     private static func parseUsage(_ obj: [String: Any]) -> ProviderUsage? {
         var u = ProviderUsage(fetchedAt: Date())
         if let fh = obj["five_hour"] as? [String: Any] {
-            u.sessionPct = providerPct(fh["utilization"])
+            u.sessionPct = providerNum(fh["utilization_precise"]) ?? providerPct(fh["utilization"])
             u.sessionResetAt = providerDate(fh["resets_at"])
         }
         if let sd = obj["seven_day"] as? [String: Any] {
-            u.weeklyPct = providerPct(sd["utilization"])
+            u.weeklyPct = providerNum(sd["utilization_precise"]) ?? providerPct(sd["utilization"])
             u.weeklyResetAt = providerDate(sd["resets_at"])
         }
 
-        // Model-scoped weekly caps (e.g. Fable). Present in the structured
-        // `limits` array as kind == "weekly_scoped" with scope.model.display_name.
-        // Auto-surfaces whatever models Anthropic reports — Fable today, others later.
+        // Model/feature-scoped caps (Fable, Ultra, Duet, …). Present in the structured
+        // `limits` array with a scope that carries a display name. Any entry that has
+        // a label + percent is surfaced, whatever its `kind`, so new products show up
+        // without an app update. Unscoped entries (plain session/weekly) are skipped:
+        // they already feed the main bars.
         var lanes: [ProviderQuotaLane] = []
+        func addLane(_ lane: ProviderQuotaLane) {
+            if lanes.contains(where: {
+                $0.label.caseInsensitiveCompare(lane.label) == .orderedSame
+            }) { return }
+            lanes.append(lane)
+        }
         if let limits = obj["limits"] as? [[String: Any]] {
             for lim in limits {
-                guard (lim["kind"] as? String) == "weekly_scoped" else { continue }
+                let kind = (lim["kind"] as? String) ?? "scoped"
                 let scope = lim["scope"] as? [String: Any] ?? [:]
                 let model = scope["model"] as? [String: Any] ?? [:]
-                let label = ((model["display_name"] as? String) ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !label.isEmpty else { continue }
+                let label = Self.firstNonEmpty([
+                    model["display_name"], scope["display_name"], scope["name"],
+                    lim["display_name"], lim["label"], lim["name"],
+                ])
+                guard let label else { continue }
                 guard let pct = providerPct(lim["percent"]) ?? providerPct(lim["utilization"]) else {
                     continue
                 }
-                let modelID = (model["id"] as? String)
+                let rawID = Self.firstNonEmpty([model["id"], scope["id"], lim["id"]])
                     ?? label.lowercased().replacingOccurrences(
                         of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
-                lanes.append(ProviderQuotaLane(
-                    id: "weekly_scoped:\(modelID)",
+                addLane(ProviderQuotaLane(
+                    id: "\(kind):\(rawID)",
                     label: label,
                     group: "weekly_scoped",
                     pct: pct,
@@ -214,33 +225,63 @@ final class ClaudeProvider: UsageProvider {
             }
         }
 
-        // Older top-level keys (seven_day_sonnet / seven_day_fable / …) still
-        // appear on some accounts; only use them when the limits array did not
-        // already cover the same label.
-        let legacyKeys: [(key: String, label: String)] = [
-            ("seven_day_fable", "Fable"),
-            ("seven_day_sonnet", "Sonnet"),
-            ("seven_day_opus", "Opus"),
-        ]
-        for entry in legacyKeys {
-            if lanes.contains(where: {
-                $0.label.caseInsensitiveCompare(entry.label) == .orderedSame
-            }) { continue }
-            guard let block = obj[entry.key] as? [String: Any] else { continue }
+        // Top-level `seven_day_<name>` blocks (seven_day_fable / _ultra / _duet / …).
+        // Generic: every non-null block with a percent becomes a lane unless the
+        // limits array already covered the same label.
+        let ignoredSuffixes: Set<String> = ["oauth_apps", "cowork", "omelette", "iguana_necktie"]
+        for key in obj.keys.sorted() where key.hasPrefix("seven_day_") {
+            let suffix = String(key.dropFirst("seven_day_".count))
+            guard !suffix.isEmpty, !ignoredSuffixes.contains(suffix) else { continue }
+            guard let block = obj[key] as? [String: Any] else { continue }
             guard let pct = providerPct(block["utilization"]) ?? providerPct(block["percent"]) else {
                 continue
             }
-            lanes.append(ProviderQuotaLane(
-                id: entry.key,
-                label: entry.label,
+            let label = suffix.split(separator: "_").map { $0.prefix(1).uppercased() + $0.dropFirst() }
+                .joined(separator: " ")
+            addLane(ProviderQuotaLane(
+                id: key,
+                label: label,
                 group: "weekly_scoped",
                 pct: pct,
                 resetAt: providerDate(block["resets_at"])
             ))
         }
 
+        // Promotional dollar credit (Claude Duet): a top-level block (obfuscated key)
+        // with limit_dollars / used_dollars and ends_at or started (any plan). Shown as "$used / $limit".
+        for key in obj.keys.sorted() where key != "seven_day" {
+            guard let block = obj[key] as? [String: Any],
+                  block["ends_at"] != nil || block["started"] != nil,
+                  let limit = providerNum(block["limit_dollars"]), limit > 0,
+                  let used = providerNum(block["used_dollars"]) else { continue }
+            func money(_ v: Double) -> String {
+                v == v.rounded() ? "$\(Int(v))" : String(format: "$%.2f", v)
+            }
+            addLane(ProviderQuotaLane(
+                id: "credit:\(key)",
+                label: "Claude Duet",
+                group: "credit",
+                pct: min(max(used / limit * 100, 0), 100),
+                resetAt: providerDate(block["resets_at"]),
+                usedText: money(used),
+                limitText: money(limit)
+            ))
+        }
+
+        if lanes.isEmpty == false {
+            claudeLog.debug("quota lanes: \(lanes.map { $0.label }.joined(separator: ","), privacy: .public)")
+        }
         if !lanes.isEmpty { u.quotaLanes = lanes }
         guard u.sessionPct != nil || u.weeklyPct != nil || !lanes.isEmpty else { return nil }
         return u
+    }
+
+    private static func firstNonEmpty(_ values: [Any?]) -> String? {
+        for v in values {
+            if let str = (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+                return str
+            }
+        }
+        return nil
     }
 }

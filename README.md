@@ -11,7 +11,7 @@ The app shows current session usage, weekly usage, reset times, and provider-spe
 - **One menu bar monitor** for Claude, Codex, Gemini, and Antigravity.
 - **Session and weekly usage** for Claude, Codex, and Gemini, including reset countdowns.
 - **Claude model-scoped weekly bars** (e.g. Fable) when Anthropic reports them in the usage API.
-- **Claude plan badge** (Pro / Max 5x / Max 20x) read from your claude.ai organization.
+- **Claude plan badge** (Pro / Max / Ultra — Max = old 5x, Ultra = old 20x) read from your claude.ai organization.
 - **Claude usage history** window: peak weekly % (and Fable %) per week, number of 5-hour sessions, and peak % of each session. Recorded locally while the app runs (`~/Library/Application Support/ClaudeUsageCounter/claude-history.json`).
 - **Antigravity model quota tracking** for Gemini, Claude, and GPT quota groups.
 - **Selectable visible agents** so the popup only shows the providers you care about.

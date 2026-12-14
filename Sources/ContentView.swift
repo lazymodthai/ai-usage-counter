@@ -332,6 +332,8 @@ struct ProviderSection: View {
 private func quotaIcon(for lane: ProviderQuotaLane) -> String {
     let key = (lane.label + " " + (lane.group ?? "")).lowercased()
     if key.contains("fable") { return "book.fill" }
+    if key.contains("ultra") { return "bolt.fill" }
+    if key.contains("duet") { return "person.2.fill" }
     if key.contains("sonnet") { return "waveform" }
     if key.contains("opus") { return "brain.head.profile" }
     if lane.group == "weekly_scoped" { return "calendar.badge.clock" }
@@ -341,6 +343,8 @@ private func quotaIcon(for lane: ProviderQuotaLane) -> String {
 private func quotaIconColor(for lane: ProviderQuotaLane, providerID: ProviderID) -> Color {
     let key = lane.label.lowercased()
     if key.contains("fable") { return Color(red: 0.72, green: 0.45, blue: 1.0) }
+    if key.contains("ultra") { return Color(red: 1.0, green: 0.62, blue: 0.2) }
+    if key.contains("duet") { return Color(red: 0.25, green: 0.8, blue: 0.6) }
     if key.contains("sonnet") { return .sonnetCyan }
     if key.contains("opus") { return .opusBlue }
     return Color.tint(for: providerID)
@@ -377,6 +381,37 @@ struct ProviderFetchStatusRow: View {
 
 // Small "menu bar" pill — filled when this provider drives the menu bar,
 // clickable to switch.
+/// Picks what one side of the Antigravity menu bar shows: a group (highest / average)
+/// or one specific model.
+struct AntigravityPickRow: View {
+    @EnvironmentObject var store: ProviderStore
+    let title: String
+    @Binding var selection: String
+
+    var body: some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 10))
+                .foregroundStyle(Color.white.opacity(0.6))
+            Spacer()
+            Picker("", selection: $selection) {
+                Text("Gemini · สูงสุด").tag("gemini:max")
+                Text("Gemini · เฉลี่ย").tag("gemini:avg")
+                Text("Claude+GPT · สูงสุด").tag("other:max")
+                Text("Claude+GPT · เฉลี่ย").tag("other:avg")
+                Text("ทุกโมเดล · สูงสุด").tag("all:max")
+                Text("ทุกโมเดล · เฉลี่ย").tag("all:avg")
+                Divider()
+                ForEach(store.antigravityAllLanes) { lane in
+                    Text(lane.label).tag(lane.id)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 150)
+        }
+    }
+}
+
 struct MenubarToggle: View {
     @EnvironmentObject var store: ProviderStore
     let providerID: ProviderID
@@ -583,6 +618,13 @@ struct SettingsView: View {
                             Text("เลือกได้เฉพาะ provider ที่เชื่อมต่อแล้ว")
                                 .font(.system(size: 9))
                                 .foregroundStyle(Color.white.opacity(0.35))
+
+                            if store.authStates[.antigravity] == .signedIn {
+                                AntigravityPickRow(title: "Antigravity · ซ้าย",
+                                                   selection: $store.antigravityLeftPick)
+                                AntigravityPickRow(title: "Antigravity · ขวา",
+                                                   selection: $store.antigravityRightPick)
+                            }
                         }
 
                         Rectangle().fill(Color.divider).frame(height: 1)
@@ -613,7 +655,7 @@ struct SettingsView: View {
                                     sessionLimitText = "\(proSessionLimit)"
                                     weeklyLimitText  = "\(proWeeklyLimit)"
                                 }
-                                PlanPresetButton(label: "Max 5×", sublabel: "44M / 440M") {
+                                PlanPresetButton(label: "Max", sublabel: "44M / 440M") {
                                     sessionLimitText = "\(maxSessionLimit)"
                                     weeklyLimitText  = "\(maxWeeklyLimit)"
                                 }
